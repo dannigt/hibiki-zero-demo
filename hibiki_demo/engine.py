@@ -188,12 +188,47 @@ def _float_to_int16(wav: np.ndarray) -> np.ndarray:
     return (np.clip(wav, -1.0, 1.0) * 32767.0).astype(np.int16)
 
 
+def _prepare_condition_tensors(bundle: HibikiBundle, gen_kwargs: dict):
+    """Prepares ConditionTensors for Hibiki / CFG using moshi's official helper."""
+    lm = bundle.lm_model
+    cfg_coef = float(gen_kwargs.get("cfg_coef", 1.0))
+    model_type = getattr(bundle.checkpoint_info, "model_type", None) or "hibiki"
+
+    # 1. Preferred: Kyutai's official helper in moshi.run_inference (also used by moshi.server)
+    for mod_name in ("moshi.run_inference", "moshi.server"):
+        try:
+            mod = __import__(mod_name, fromlist=["get_condition_tensors"])
+            fn = getattr(mod, "get_condition_tensors", None)
+            if fn is not None:
+                conds = fn(model_type, lm, batch_size=1, cfg_coef=cfg_coef)
+                if conds is not None:
+                    return conds
+        except Exception as exc:
+            print(f"[hibiki_demo] {mod_name}.get_condition_tensors skipped: {exc}")
+
+    # 2. Fallback: prepare directly via lm.condition_provider if present
+    provider = getattr(lm, "condition_provider", None)
+    if provider is not None:
+        from moshi.conditioners import ConditionAttributes
+
+        cond_keys = list(getattr(provider, "conditioners", {}).keys())
+        pos_text = {k: ("very_good" if k == "description" else "") for k in cond_keys}
+        if cfg_coef != 1.0:
+            neg_text = {k: ("very_bad" if k == "description" else "") for k in cond_keys}
+            attrs = [ConditionAttributes(text=pos_text), ConditionAttributes(text=neg_text)]
+        else:
+            attrs = [ConditionAttributes(text=pos_text)]
+        return provider.prepare(attrs)
+
+    return {}
+
+
 def _build_lm_gen(
     bundle: HibikiBundle,
     temp_audio: float,
     temp_text: float,
 ) -> LMGen:
-    """Safely constructs LMGen, avoiding temp=0 division-by-zero and filtering unknown kwargs."""
+    """Safely constructs LMGen, avoiding temp=0 division-by-zero and preparing condition_tensors."""
     raw_cfg = dict(getattr(bundle.checkpoint_info, "lm_gen_config", {}) or {})
     sig_params = inspect.signature(LMGen.__init__).parameters
     accepts_var_kw = any(
@@ -217,21 +252,9 @@ def _build_lm_gen(
         gen_kwargs["temp"] = max(t_audio, 1e-4)
         gen_kwargs["temp_text"] = max(t_text, 1e-4)
 
-    # Ensure condition_tensors are populated if the checkpoint uses a condition_provider
-    if (
-        getattr(bundle.lm_model, "condition_provider", None) is not None
-        and "condition_tensors" in sig_params
-        and "condition_tensors" not in gen_kwargs
-    ):
-        try:
-            from moshi.models.lm_utils import get_condition_tensors  # type: ignore
-
-            cfg_coef = gen_kwargs.get("cfg_coef", 1.0)
-            gen_kwargs["condition_tensors"] = get_condition_tensors(
-                "hibiki", bundle.lm_model, batch_size=1, cfg_coef=cfg_coef
-            )
-        except Exception:
-            pass
+    # Always supply condition_tensors when LMGen accepts them (required by Hibiki / CFG)
+    if "condition_tensors" in sig_params and gen_kwargs.get("condition_tensors") is None:
+        gen_kwargs["condition_tensors"] = _prepare_condition_tensors(bundle, gen_kwargs)
 
     return LMGen(bundle.lm_model, **gen_kwargs)
 
