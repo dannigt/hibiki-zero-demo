@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hibiki-Zero 3B — Live Simultaneous Translation</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-2: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      padding: 28px 16px;
+    }
+    .container {
+      width: 100%;
+      max-width: 860px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--muted);
+    }
+    .dot.live { background: var(--green); box-shadow: 0 0 10px var(--green); }
+    .dot.connecting { background: var(--amber); }
+    .dot.error { background: var(--red); }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+    button {
+      border: none;
+      border-radius: 10px;
+      padding: 11px 18px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.05s ease, background 0.15s ease;
+    }
+    button:active { transform: scale(0.98); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      color: white;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-danger {
+      background: var(--red);
+      color: white;
+    }
+    .btn-secondary {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover:not(:disabled) { background: #273549; }
+
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13.5px;
+      color: var(--text);
+      margin-left: auto;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+    .meters {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .meter-box {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .meter-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .bar-bg {
+      height: 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      transition: width 0.06s linear;
+    }
+    .bar-mic { background: linear-gradient(90deg, #3b82f6, #60a5fa); }
+    .bar-out { background: linear-gradient(90deg, #10b981, #34d399); }
+
+    .telemetry {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .telemetry strong { color: var(--text); font-weight: 600; }
+
+    .transcript-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .transcript-title {
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    #transcript {
+      min-height: 220px;
+      max-height: 360px;
+      overflow-y: auto;
+      background: #090e1a;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 16px;
+      font-size: 19px;
+      line-height: 1.6;
+      color: #f1f5f9;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+    .placeholder { color: #475569; font-style: italic; font-size: 15px; }
+
+    details {
+      font-size: 13px;
+      color: var(--muted);
+    }
+    details summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text);
+      user-select: none;
+    }
+    .settings-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-top: 12px;
+    }
+    .setting-item label {
+      display: flex;
+      justify-content: space-between;
+      margin-bottom: 4px;
+    }
+    .setting-item input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .tip {
+      font-size: 12.5px;
+      color: var(--muted);
+      background: rgba(59, 130, 246, 0.08);
+      border: 1px solid rgba(59, 130, 246, 0.25);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    #errorBox {
+      display: none;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.4);
+      color: #fecaca;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>🎙️ Hibiki-Zero 3B — Live Simultaneous Translation</h1>
+        <p class="subtitle">Speak continuously in French, Spanish, Portuguese, or German → live English text &amp; voice (12.5 Hz)</p>
+      </div>
+      <div class="badge">
+        <span id="statusDot" class="dot"></span>
+        <span id="statusText">Idle</span>
+      </div>
+    </header>
+
+    <div class="tip">
+      🎧 <strong>Recommended:</strong> Wear headphones so your microphone does not re-capture the translated English audio.
+      If you're using speakers without headphones, check <strong>Mute Translated Audio</strong> below to test live English subtitles cleanly.
+    </div>
+
+    <div id="errorBox"></div>
+
+    <div class="card">
+      <div class="controls">
+        <button id="startBtn" class="btn-primary">Start Live Translation</button>
+        <button id="stopBtn" class="btn-danger" disabled>Stop</button>
+        <button id="resetBtn" class="btn-secondary" disabled>Reset Context &amp; Clear</button>
+
+        <label class="toggle">
+          <input type="checkbox" id="muteToggle" />
+          Mute Translated Audio
+        </label>
+      </div>
+
+      <div class="meters">
+        <div class="meter-box">
+          <div class="meter-label">
+            <span>Microphone Input (24 kHz)</span>
+            <span id="micDb">0%</span>
+          </div>
+          <div class="bar-bg"><div id="micBar" class="bar-fill bar-mic"></div></div>
+        </div>
+        <div class="meter-box">
+          <div class="meter-label">
+            <span>Translated Speech Output</span>
+            <span id="outDb">0%</span>
+          </div>
+          <div class="bar-bg"><div id="outBar" class="bar-fill bar-out"></div></div>
+        </div>
+      </div>
+
+      <div class="telemetry">
+        <span>Step Time: <strong id="stepMs">—</strong> <span style="opacity:0.7">(must stay &lt; 80 ms)</span></span>
+        <span>Session Time: <strong id="sessionTime">00:00</strong> / 05:12</span>
+        <span>Tokens Emitted: <strong id="tokenCount">0</strong></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="transcript-header">
+        <span class="transcript-title">Live English Translation</span>
+        <button id="copyBtn" class="btn-secondary" style="padding:5px 10px;font-size:12px;">Copy Text</button>
+      </div>
+      <div id="transcript"><span class="placeholder">Click "Start Live Translation" and start speaking in French, Spanish, Portuguese, or German...</span></div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>Generation &amp; Streaming Settings</summary>
+        <div class="settings-grid">
+          <div class="setting-item">
+            <label><span>Audio Temp</span><span id="tempAudioVal">0.80</span></label>
+            <input type="range" id="tempAudio" min="0.1" max="1.2" step="0.05" value="0.80" />
+          </div>
+          <div class="setting-item">
+            <label><span>Text Temp</span><span id="tempTextVal">0.50</span></label>
+            <input type="range" id="tempText" min="0.05" max="1.0" step="0.05" value="0.50" />
+          </div>
+          <div class="setting-item">
+            <label><span>Playback Buffer (ms)</span><span id="jitterMsVal">140</span></label>
+            <input type="range" id="jitterMs" min="60" max="400" step="20" value="140" />
+          </div>
+        </div>
+      </details>
+    </div>
+  </div>
+
+  <script>
+    const TARGET_SR = 24000;
+    const FRAME_SIZE = 1920; // 80 ms @ 24 kHz
+
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const resetBtn = document.getElementById("resetBtn");
+    const copyBtn = document.getElementById("copyBtn");
+    const muteToggle = document.getElementById("muteToggle");
+    const statusDot = document.getElementById("statusDot");
+    const statusText = document.getElementById("statusText");
+    const transcriptEl = document.getElementById("transcript");
+    const errorBox = document.getElementById("errorBox");
+    const micBar = document.getElementById("micBar");
+    const outBar = document.getElementById("outBar");
+    const micDb = document.getElementById("micDb");
+    const outDb = document.getElementById("outDb");
+    const stepMsEl = document.getElementById("stepMs");
+    const sessionTimeEl = document.getElementById("sessionTime");
+    const tokenCountEl = document.getElementById("tokenCount");
+
+    const tempAudioInput = document.getElementById("tempAudio");
+    const tempTextInput = document.getElementById("tempText");
+    const jitterMsInput = document.getElementById("jitterMs");
+
+    tempAudioInput.oninput = () => (document.getElementById("tempAudioVal").textContent = Number(tempAudioInput.value).toFixed(2));
+    tempTextInput.oninput = () => (document.getElementById("tempTextVal").textContent = Number(tempTextInput.value).toFixed(2));
+    jitterMsInput.oninput = () => (document.getElementById("jitterMsVal").textContent = jitterMsInput.value);
+
+    let ws = null;
+    let micStream = null;
+    let captureCtx = null;
+    let playCtx = null;
+    let playGain = null;
+    let workletNode = null;
+    let scriptNode = null;
+    let sourceNode = null;
+    let nextPlayTime = 0;
+    let transcriptText = "";
+    let tokenCount = 0;
+    let isRunning = false;
+
+    // Linear resampling accumulator for mic capture (handles 48 kHz / 44.1 kHz / 24 kHz seamlessly)
+    let pending24k = new Float32Array(0);
+
+    function setStatus(state, label) {
+      statusDot.className = "dot " + (state || "");
+      statusText.textContent = label;
+    }
+
+    function showError(msg) {
+      errorBox.style.display = "block";
+      errorBox.textContent = msg;
+    }
+
+    function clearError() {
+      errorBox.style.display = "none";
+      errorBox.textContent = "";
+    }
+
+    function formatTime(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+    }
+
+    function updateMeter(barEl, labelEl, floatSamples) {
+      let sum = 0;
+      for (let i = 0; i < floatSamples.length; i++) {
+        sum += floatSamples[i] * floatSamples[i];
+      }
+      const rms = Math.sqrt(sum / Math.max(1, floatSamples.length));
+      const pct = Math.min(100, Math.round(rms * 350));
+      barEl.style.width = pct + "%";
+      labelEl.textContent = pct + "%";
+    }
+
+    function resampleTo24k(input, inputRate) {
+      if (inputRate === TARGET_SR) return input;
+      const ratio = inputRate / TARGET_SR;
+      const outLen = Math.floor(input.length / ratio);
+      const out = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const srcIdx = i * ratio;
+        const i0 = Math.floor(srcIdx);
+        const i1 = Math.min(i0 + 1, input.length - 1);
+        const frac = srcIdx - i0;
+        out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+      }
+      return out;
+    }
+
+    function handleCapturedPcm(floatChunk, inputRate) {
+      if (!isRunning || !ws || ws.readyState !== WebSocket.OPEN) return;
+      updateMeter(micBar, micDb, floatChunk);
+
+      const chunk24k = resampleTo24k(floatChunk, inputRate);
+      const merged = new Float32Array(pending24k.length + chunk24k.length);
+      merged.set(pending24k, 0);
+      merged.set(chunk24k, pending24k.length);
+
+      let offset = 0;
+      while (offset + FRAME_SIZE <= merged.length) {
+        const frame = merged.subarray(offset, offset + FRAME_SIZE);
+        const i16 = new Int16Array(FRAME_SIZE);
+        for (let i = 0; i < FRAME_SIZE; i++) {
+          const s = Math.max(-1, Math.min(1, frame[i]));
+          i16[i] = s < 0 ? s * 32768 : s * 32767;
+        }
+        ws.send(i16.buffer);
+        offset += FRAME_SIZE;
+      }
+      pending24k = merged.slice(offset);
+    }
+
+    function scheduleAudioPlayback(arrayBuffer) {
+      if (!playCtx) return;
+      const i16 = new Int16Array(arrayBuffer);
+      const f32 = new Float32Array(i16.length);
+      for (let i = 0; i < i16.length; i++) {
+        f32[i] = i16[i] / 32768.0;
+      }
+      updateMeter(outBar, outDb, f32);
+
+      const audioBuf = playCtx.createBuffer(1, f32.length, TARGET_SR);
+      audioBuf.copyToChannel(f32, 0);
+
+      const src = playCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(playGain);
+
+      const jitterSec = Number(jitterMsInput.value) / 1000.0;
+      const now = playCtx.currentTime;
+      if (nextPlayTime < now + 0.015) {
+        nextPlayTime = now + jitterSec;
+      } else if (nextPlayTime - now > 0.9) {
+        // Prevent runaway drift if tab was briefly throttled
+        nextPlayTime = now + jitterSec;
+      }
+      src.start(nextPlayTime);
+      nextPlayTime += audioBuf.duration;
+    }
+
+    muteToggle.onchange = () => {
+      if (playGain) {
+        playGain.gain.value = muteToggle.checked ? 0.0 : 1.0;
+      }
+    };
+
+    copyBtn.onclick = async () => {
+      if (!transcriptText) return;
+      try {
+        await navigator.clipboard.writeText(transcriptText.trim());
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => (copyBtn.textContent = "Copy Text"), 1200);
+      } catch (_) {}
+    };
+
+    async function setupMicCapture() {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      try {
+        captureCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_SR });
+      } catch (_) {
+        captureCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      await captureCtx.resume();
+
+      sourceNode = captureCtx.createMediaStreamSource(micStream);
+
+      // Prefer AudioWorklet (modern, glitch-free); fall back to ScriptProcessorNode if needed
+      if (captureCtx.audioWorklet) {
+        const workletCode = `
+          class PcmCaptureProcessor extends AudioWorkletProcessor {
+            process(inputs) {
+              const input = inputs[0];
+              if (input && input[0] && input[0].length > 0) {
+                this.port.postMessage(new Float32Array(input[0]));
+              }
+              return true;
+            }
+          }
+          registerProcessor("pcm-capture-processor", PcmCaptureProcessor);
+        `;
+        const blob = new Blob([workletCode], { type: "application/javascript" });
+        const url = URL.createObjectURL(blob);
+        await captureCtx.audioWorklet.addModule(url);
+        URL.revokeObjectURL(url);
+
+        workletNode = new AudioWorkletNode(captureCtx, "pcm-capture-processor");
+        workletNode.port.onmessage = (e) => handleCapturedPcm(e.data, captureCtx.sampleRate);
+        sourceNode.connect(workletNode);
+        // Connect silently to destination so Chrome keeps the worklet graph clocking
+        const silentGain = captureCtx.createGain();
+        silentGain.gain.value = 0;
+        workletNode.connect(silentGain);
+        silentGain.connect(captureCtx.destination);
+      } else {
+        scriptNode = captureCtx.createScriptProcessor(2048, 1, 1);
+        scriptNode.onaudioprocess = (e) => {
+          handleCapturedPcm(new Float32Array(e.inputBuffer.getChannelData(0)), captureCtx.sampleRate);
+        };
+        sourceNode.connect(scriptNode);
+        scriptNode.connect(captureCtx.destination);
+      }
+    }
+
+    async function startLive() {
+      clearError();
+      startBtn.disabled = true;
+      setStatus("connecting", "Requesting mic & connecting...");
+
+      try {
+        // Prepare playback context inside user gesture so browser allows autoplay
+        try {
+          playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_SR });
+        } catch (_) {
+          playCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        await playCtx.resume();
+        playGain = playCtx.createGain();
+        playGain.gain.value = muteToggle.checked ? 0.0 : 1.0;
+        playGain.connect(playCtx.destination);
+        nextPlayTime = 0;
+
+        await setupMicCapture();
+
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const qs = new URLSearchParams({
+          temp: tempAudioInput.value,
+          temp_text: tempTextInput.value,
+        });
+        ws = new WebSocket(`${proto}//${location.host}/ws?${qs.toString()}`);
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+          setStatus("connecting", "Initializing GPU streaming state...");
+        };
+
+        ws.onmessage = (event) => {
+          if (typeof event.data === "string") {
+            const msg = JSON.parse(event.data);
+            if (msg.type === "ready") {
+              isRunning = true;
+              pending24k = new Float32Array(0);
+              stopBtn.disabled = false;
+              resetBtn.disabled = false;
+              setStatus("live", "Live — Listening & Translating");
+            } else if (msg.type === "token") {
+              transcriptText += msg.text;
+              tokenCount += 1;
+              transcriptEl.textContent = transcriptText.trimStart();
+              transcriptEl.scrollTop = transcriptEl.scrollHeight;
+              tokenCountEl.textContent = String(tokenCount);
+              stepMsEl.textContent = `${msg.step_ms.toFixed(1)} ms`;
+              sessionTimeEl.textContent = formatTime(msg.t);
+            } else if (msg.type === "stats") {
+              stepMsEl.textContent = `${msg.step_ms.toFixed(1)} ms`;
+              sessionTimeEl.textContent = formatTime(msg.t);
+            } else if (msg.type === "reset_ack") {
+              transcriptText = "";
+              tokenCount = 0;
+              nextPlayTime = 0;
+              transcriptEl.innerHTML = '<span class="placeholder">Context reset — speak whenever ready...</span>';
+              tokenCountEl.textContent = "0";
+              sessionTimeEl.textContent = "00:00";
+            } else if (msg.type === "status") {
+              setStatus("connecting", msg.message || msg.state);
+            } else if (msg.type === "error") {
+              showError(msg.message);
+              setStatus("error", "Server Error");
+            }
+          } else {
+            scheduleAudioPlayback(event.data);
+          }
+        };
+
+        ws.onerror = () => {
+          showError("WebSocket connection error. Make sure Colab Cell 3 is still running.");
+          setStatus("error", "Connection Error");
+        };
+
+        ws.onclose = () => {
+          if (isRunning) {
+            stopLive();
+            setStatus("", "Disconnected");
+          }
+        };
+      } catch (err) {
+        showError(String(err));
+        stopLive();
+        setStatus("error", "Mic / Start Error");
+      }
+    }
+
+    function stopLive() {
+      isRunning = false;
+      pending24k = new Float32Array(0);
+
+      if (ws) {
+        try { ws.close(); } catch (_) {}
+        ws = null;
+      }
+      if (workletNode) {
+        try { workletNode.disconnect(); } catch (_) {}
+        workletNode = null;
+      }
+      if (scriptNode) {
+        try { scriptNode.disconnect(); } catch (_) {}
+        scriptNode = null;
+      }
+      if (sourceNode) {
+        try { sourceNode.disconnect(); } catch (_) {}
+        sourceNode = null;
+      }
+      if (micStream) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
+      }
+      if (captureCtx) {
+        try { captureCtx.close(); } catch (_) {}
+        captureCtx = null;
+      }
+      if (playCtx) {
+        try { playCtx.close(); } catch (_) {}
+        playCtx = null;
+        playGain = null;
+      }
+
+      micBar.style.width = "0%";
+      outBar.style.width = "0%";
+      micDb.textContent = "0%";
+      outDb.textContent = "0%";
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+      resetBtn.disabled = true;
+      setStatus("", "Idle");
+    }
+
+    startBtn.onclick = startLive;
+    stopBtn.onclick = stopLive;
+    resetBtn.onclick = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        pending24k = new Float32Array(0);
+        ws.send(JSON.stringify({
+          type: "reset",
+          temp: Number(tempAudioInput.value),
+          temp_text: Number(tempTextInput.value),
+        }));
+      }
+    };
+  </script>
+</body>
+</html>
