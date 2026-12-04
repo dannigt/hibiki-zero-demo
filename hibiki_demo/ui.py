@@ -40,9 +40,9 @@ def build_demo(bundle: engine.HibikiBundle) -> gr.Blocks:
                     temp_text = gr.Slider(
                         0.0,
                         1.0,
-                        value=0.0,
+                        value=0.5,
                         step=0.05,
-                        label="Text Temperature (temp_text, 0 = greedy)",
+                        label="Text Temperature (temp_text)",
                     )
                     trailing_silence = gr.Slider(
                         1.0,
@@ -59,7 +59,7 @@ def build_demo(bundle: engine.HibikiBundle) -> gr.Blocks:
                     lines=4,
                     placeholder="Translated English text will stream here...",
                 )
-                stats_out = gr.Textbox(label="Streaming Telemetry (12.5 Hz Step Loop)", lines=2)
+                stats_out = gr.Textbox(label="Streaming Telemetry (12.5 Hz Step Loop)", lines=4)
                 audio_out = gr.Audio(
                     label="Translated English Speech (24 kHz Mimi Output)", type="numpy"
                 )

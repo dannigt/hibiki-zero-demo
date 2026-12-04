@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass
 import gc
+import inspect
 import time
+import traceback
 from typing import Any, Optional, Tuple
 
 import librosa
-import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import numpy as np
 import torch
 from moshi.models import LMGen, loaders
@@ -143,7 +145,8 @@ def build_alignment_figure(
     total_duration_sec: float,
 ):
     """Plots source waveform, translated waveform, and emitted English word timestamps."""
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(11, 4.2), sharex=True)
+    fig = Figure(figsize=(11, 4.2), dpi=100)
+    ax1, ax2 = fig.subplots(2, 1, sharex=True)
     t_axis = np.linspace(0, total_duration_sec, len(src_wav))
 
     ax1.plot(t_axis, src_wav, color="#3b82f6", linewidth=0.7, alpha=0.85)
@@ -180,11 +183,64 @@ def build_alignment_figure(
     return fig
 
 
+def _float_to_int16(wav: np.ndarray) -> np.ndarray:
+    """Converts float32 audio in [-1, 1] to int16 for reliable Gradio playback."""
+    return (np.clip(wav, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+
+def _build_lm_gen(
+    bundle: HibikiBundle,
+    temp_audio: float,
+    temp_text: float,
+) -> LMGen:
+    """Safely constructs LMGen, avoiding temp=0 division-by-zero and filtering unknown kwargs."""
+    raw_cfg = dict(getattr(bundle.checkpoint_info, "lm_gen_config", {}) or {})
+    sig_params = inspect.signature(LMGen.__init__).parameters
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+    )
+    gen_kwargs = (
+        raw_cfg
+        if accepts_var_kw
+        else {k: v for k, v in raw_cfg.items() if k in sig_params}
+    )
+
+    # LMGen divides logits by temp / temp_text when use_sampling=True; clamp away from 0.0
+    t_audio = float(temp_audio)
+    t_text = float(temp_text)
+    if t_audio <= 0.0 and t_text <= 0.0:
+        gen_kwargs["use_sampling"] = False
+        gen_kwargs["temp"] = 1.0
+        gen_kwargs["temp_text"] = 1.0
+    else:
+        gen_kwargs["use_sampling"] = True
+        gen_kwargs["temp"] = max(t_audio, 1e-4)
+        gen_kwargs["temp_text"] = max(t_text, 1e-4)
+
+    # Ensure condition_tensors are populated if the checkpoint uses a condition_provider
+    if (
+        getattr(bundle.lm_model, "condition_provider", None) is not None
+        and "condition_tensors" in sig_params
+        and "condition_tensors" not in gen_kwargs
+    ):
+        try:
+            from moshi.models.lm_utils import get_condition_tensors  # type: ignore
+
+            cfg_coef = gen_kwargs.get("cfg_coef", 1.0)
+            gen_kwargs["condition_tensors"] = get_condition_tensors(
+                "hibiki", bundle.lm_model, batch_size=1, cfg_coef=cfg_coef
+            )
+        except Exception:
+            pass
+
+    return LMGen(bundle.lm_model, **gen_kwargs)
+
+
 def stream_translate(
     bundle: HibikiBundle,
     audio_input: Optional[Tuple[int, np.ndarray]],
     temp_audio: float = 0.8,
-    temp_text: float = 0.0,
+    temp_text: float = 0.5,
     trailing_silence_sec: float = 3.0,
 ):
     """
@@ -202,94 +258,121 @@ def stream_translate(
         )
         return
 
-    src_wav = preprocess_audio(bundle, audio_input, trailing_silence_sec=trailing_silence_sec)
-    num_frames = len(src_wav) // bundle.frame_size
-    total_duration_sec = len(src_wav) / bundle.sample_rate
+    try:
+        src_wav = preprocess_audio(
+            bundle, audio_input, trailing_silence_sec=trailing_silence_sec
+        )
+        num_frames = len(src_wav) // bundle.frame_size
+        total_duration_sec = len(src_wav) / bundle.sample_rate
 
-    gen_kwargs = dict(getattr(bundle.checkpoint_info, "lm_gen_config", {}) or {})
-    gen_kwargs["temp"] = float(temp_audio)
-    gen_kwargs["temp_text"] = float(temp_text)
-    lm_gen = LMGen(bundle.lm_model, **gen_kwargs)
+        # Ensure Mimi codebook count matches Hibiki-Zero (16 input / 16 output codebooks)
+        other_q = getattr(bundle.lm_model, "other_codebooks", None)
+        dep_q = getattr(bundle.lm_model, "dep_q", None)
+        if other_q is not None and dep_q is not None:
+            needed_q = max(int(other_q), int(dep_q))
+            if getattr(bundle.mimi, "num_codebooks", None) != needed_q:
+                bundle.mimi.set_num_codebooks(needed_q)
 
-    emitted_pieces = []
-    token_events = []
-    decoded_pcm_chunks = []
-    wait_frames = 0
+        lm_gen = _build_lm_gen(bundle, temp_audio=temp_audio, temp_text=temp_text)
 
-    t_start = time.perf_counter()
+        emitted_pieces = []
+        token_events = []
+        decoded_pcm_chunks = []
+        wait_frames = 0
 
-    with torch.no_grad(), bundle.mimi.streaming(1), lm_gen.streaming(1):
-        for frame_idx in range(num_frames):
-            frame_time_sec = frame_idx * (bundle.frame_size / bundle.sample_rate)
-            chunk_np = src_wav[
-                frame_idx * bundle.frame_size : (frame_idx + 1) * bundle.frame_size
-            ]
-            chunk_tensor = (
-                torch.from_numpy(chunk_np)
-                .to(device=bundle.device, dtype=torch.float32)
-                .view(1, 1, bundle.frame_size)
-            )
+        t_start = time.perf_counter()
 
-            # 1. Encode 80 ms source audio frame into Mimi acoustic tokens
-            codes = bundle.mimi.encode(chunk_tensor)
-
-            # 2. Step the Hibiki-Zero language model by one 80 ms frame
-            tokens = lm_gen.step(codes)
-            if tokens is None:
-                decoded_pcm_chunks.append(np.zeros(bundle.frame_size, dtype=np.float32))
-                continue
-
-            # 3. Decode target English speech tokens (channels 1..Q) back to 24 kHz PCM
-            audio_tokens = tokens[:, 1:]
-            pcm_out = bundle.mimi.decode(audio_tokens)
-            pcm_np = pcm_out[0, 0].detach().cpu().numpy()
-            decoded_pcm_chunks.append(pcm_np)
-
-            # 4. Decode inner-monologue English text token (channel 0)
-            text_token_id = int(tokens[0, 0, 0].item())
-            if text_token_id not in (0, 3):  # 0 and 3 are special PAD / EPAD control tokens
-                piece = bundle.text_tokenizer.id_to_piece(text_token_id).replace("▁", " ")
-                emitted_pieces.append(piece)
-                token_events.append((frame_time_sec, piece))
-
-                live_transcript = "".join(emitted_pieces).strip()
-                elapsed = time.perf_counter() - t_start
-                rtf = elapsed / max(frame_time_sec, 0.08)
-                status = (
-                    f"Streaming frame {frame_idx + 1}/{num_frames} "
-                    f"({frame_time_sec:.2f}s / {total_duration_sec:.2f}s) | RTF: {rtf:.2f}x"
+        with torch.no_grad(), bundle.mimi.streaming(1), lm_gen.streaming(1):
+            for frame_idx in range(num_frames):
+                frame_time_sec = frame_idx * (bundle.frame_size / bundle.sample_rate)
+                chunk_np = src_wav[
+                    frame_idx * bundle.frame_size : (frame_idx + 1) * bundle.frame_size
+                ]
+                chunk_tensor = (
+                    torch.from_numpy(chunk_np)
+                    .to(device=bundle.device, dtype=torch.float32)
+                    .view(1, 1, bundle.frame_size)
                 )
-                yield live_transcript, status, None, None, None
-            else:
-                wait_frames += 1
 
-    elapsed_total = time.perf_counter() - t_start
-    rtf_total = elapsed_total / max(total_duration_sec, 0.08)
-    trg_wav = np.concatenate(decoded_pcm_chunks)
+                # 1. Encode 80 ms source audio frame into Mimi acoustic tokens
+                codes = bundle.mimi.encode(chunk_tensor)
+                if other_q is not None and codes.shape[1] > int(other_q):
+                    codes = codes[:, : int(other_q)]
 
-    # Build a stereo comparison track: Left = original speech, Right = simultaneous translation
-    stereo_wav = np.stack([src_wav[: len(trg_wav)], trg_wav], axis=-1)
+                # 2. Step the Hibiki-Zero language model by one 80 ms frame
+                tokens = lm_gen.step(codes)
+                if tokens is None:
+                    decoded_pcm_chunks.append(
+                        np.zeros(bundle.frame_size, dtype=np.float32)
+                    )
+                    continue
 
-    final_transcript = (
-        "".join(emitted_pieces).strip()
-        or "(No English text tokens emitted — try speaking louder or longer.)"
-    )
-    first_word_lag = f"{token_events[0][0]:.2f}s" if token_events else "N/A"
-    summary_stats = (
-        f"Done in {elapsed_total:.2f}s for {total_duration_sec:.2f}s audio "
-        f"(RTF: {rtf_total:.2f}x — <1.0x is faster than real-time)\n"
-        f"First token emitted at: {first_word_lag} | Emitted text tokens: {len(token_events)} | "
-        f"Wait (PAD/EPAD) frames: {wait_frames}/{num_frames}"
-    )
+                # 3. Decode target English speech tokens (channels 1..Q) back to 24 kHz PCM
+                audio_tokens = tokens[:, 1:]
+                pcm_out = bundle.mimi.decode(audio_tokens)
+                pcm_np = pcm_out[0, 0].detach().cpu().float().numpy()
+                decoded_pcm_chunks.append(pcm_np)
 
-    fig = build_alignment_figure(
-        src_wav[: len(trg_wav)], trg_wav, token_events, total_duration_sec
-    )
+                # 4. Decode inner-monologue English text token (channel 0)
+                text_token_id = int(tokens[0, 0, 0].item())
+                if text_token_id not in (0, 3):  # 0 and 3 are special PAD / EPAD control tokens
+                    piece = bundle.text_tokenizer.id_to_piece(text_token_id).replace("▁", " ")
+                    emitted_pieces.append(piece)
+                    token_events.append((frame_time_sec, piece))
 
-    yield (
-        final_transcript,
-        summary_stats,
-        (bundle.sample_rate, trg_wav),
-        (bundle.sample_rate, stereo_wav),
-        fig,
-    )
+                    live_transcript = "".join(emitted_pieces).strip()
+                    elapsed = time.perf_counter() - t_start
+                    rtf = elapsed / max(frame_time_sec, 0.08)
+                    status = (
+                        f"Streaming frame {frame_idx + 1}/{num_frames} "
+                        f"({frame_time_sec:.2f}s / {total_duration_sec:.2f}s) | RTF: {rtf:.2f}x"
+                    )
+                    yield live_transcript, status, None, None, None
+                else:
+                    wait_frames += 1
+
+        elapsed_total = time.perf_counter() - t_start
+        rtf_total = elapsed_total / max(total_duration_sec, 0.08)
+        trg_wav = (
+            np.concatenate(decoded_pcm_chunks)
+            if decoded_pcm_chunks
+            else np.zeros_like(src_wav)
+        )
+
+        # Build a stereo comparison track: Left = original speech, Right = simultaneous translation
+        min_len = min(len(src_wav), len(trg_wav))
+        stereo_wav = np.stack([src_wav[:min_len], trg_wav[:min_len]], axis=-1)
+
+        final_transcript = (
+            "".join(emitted_pieces).strip()
+            or "(No English text tokens emitted — try speaking louder or longer.)"
+        )
+        first_word_lag = f"{token_events[0][0]:.2f}s" if token_events else "N/A"
+        summary_stats = (
+            f"Done in {elapsed_total:.2f}s for {total_duration_sec:.2f}s audio "
+            f"(RTF: {rtf_total:.2f}x — <1.0x is faster than real-time)\n"
+            f"First token emitted at: {first_word_lag} | Emitted text tokens: {len(token_events)} | "
+            f"Wait (PAD/EPAD) frames: {wait_frames}/{num_frames}"
+        )
+
+        fig = build_alignment_figure(
+            src_wav[:min_len], trg_wav[:min_len], token_events, total_duration_sec
+        )
+
+        yield (
+            final_transcript,
+            summary_stats,
+            (bundle.sample_rate, _float_to_int16(trg_wav)),
+            (bundle.sample_rate, _float_to_int16(stereo_wav)),
+            fig,
+        )
+    except Exception:
+        tb = traceback.format_exc()
+        print(tb)
+        yield (
+            "⚠️ Translation failed — see exact traceback in Telemetry box below.",
+            tb,
+            None,
+            None,
+            None,
+        )
